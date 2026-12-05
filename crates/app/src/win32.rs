@@ -11597,3 +11597,20 @@ mod watch {
         }
     }
 }
+
+pub(crate) fn adapter_received(alias: &str) -> Option<(u64, u64)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceAliasToLuid, GetIfEntry2, MIB_IF_ROW2,
+    };
+    let alias: Vec<u16> = alias.encode_utf16().chain(Some(0)).collect();
+    let mut row = MIB_IF_ROW2::default();
+    // SAFETY: Both calls write into the owned row; the UTF-16 alias lives through the call.
+    unsafe {
+        if ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut row.InterfaceLuid) != 0
+            || GetIfEntry2(&mut row) != 0
+        {
+            return None;
+        }
+        Some((row.InterfaceLuid.Value, row.InOctets))
+    }
+}

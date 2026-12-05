@@ -2602,7 +2602,8 @@ impl OptionsDialog {
         // The choices: any, then each adapter with its address (the ones with none too: a VPN
         // switched off), the chosen one kept when it's gone.
         let chosen = self.s.net_adapter.trim().to_owned();
-        let mut values: Vec<String> = vec![String::new()];
+        let secondary = self.s.secondary_net_adapter.trim().to_owned();
+        let mut values = vec![(String::new(), String::new())];
         let mut labels: Vec<String> =
             // i18n: Options → Network adapter: the first choice: no adapter is chosen, the system picks one for each connection
             vec![crate::i18n::t("Any (the system chooses)").to_owned()];
@@ -2611,7 +2612,7 @@ impl OptionsDialog {
                 a.v4.first()
                     .map(|v| v.to_string())
                     .or(a.v6.first().map(|v| v.to_string()));
-            values.push(a.name.clone());
+            values.push((a.name.clone(), String::new()));
             labels.push(match ip {
                 Some(ip) => format!("{} \u{2014} {ip}", a.name),
                 None => crate::i18n::fmt(
@@ -2621,16 +2622,45 @@ impl OptionsDialog {
                 ),
             });
         }
-        if !chosen.is_empty() && !values.iter().any(|v| v.eq_ignore_ascii_case(&chosen)) {
-            values.push(chosen.clone());
+        let available = adapters
+            .iter()
+            .filter(|a| !a.v4.is_empty() || !a.v6.is_empty())
+            .collect::<Vec<_>>();
+        for (index, first) in available.iter().enumerate() {
+            for second in available.iter().skip(index + 1) {
+                // Keep the last primary first if this pair was already saved.
+                let (first, second) = if second.name.eq_ignore_ascii_case(&chosen) {
+                    (*second, *first)
+                } else {
+                    (*first, *second)
+                };
+                values.push((first.name.clone(), second.name.clone()));
+                labels.push(format!("{} + {}", first.name, second.name));
+            }
+        }
+        if !chosen.is_empty()
+            && !values
+                .iter()
+                .any(|(a, b)| a.eq_ignore_ascii_case(&chosen) && b.eq_ignore_ascii_case(&secondary))
+        {
+            values.push((chosen.clone(), secondary.clone()));
             labels.push(crate::i18n::fmt(
                 crate::i18n::t("{adapter} (not connected)"),
-                &[("adapter", &chosen)],
+                &[(
+                    "adapter",
+                    &if secondary.is_empty() {
+                        chosen.clone()
+                    } else {
+                        format!("{chosen} + {secondary}")
+                    },
+                )],
             ));
         }
         let at = values
             .iter()
-            .position(|v| v.eq_ignore_ascii_case(&chosen))
+            .position(|(a, b)| {
+                a.eq_ignore_ascii_case(&chosen) && b.eq_ignore_ascii_case(&secondary)
+            })
             .unwrap_or(0);
         let shown: Vec<&str> = labels.iter().map(String::as_str).collect();
         if let Some(i) = winui::combo_light(
@@ -2641,7 +2671,7 @@ impl OptionsDialog {
             true,
             "opt-adapter",
         ) {
-            self.s.net_adapter = values[i].clone();
+            (self.s.net_adapter, self.s.secondary_net_adapter) = values[i].clone();
         }
         // What it does now.
         let (line, ok) = match mdm_engine::net::route_for(&self.s.net_adapter, &adapters) {
@@ -2669,7 +2699,16 @@ impl OptionsDialog {
                 );
                 // Downloads, torrents (#143), video pages and galleries (through the helpers'
                 // relay, #35) all go through it on every system: nothing more to say.
-                (line, true)
+                if self.s.secondary_net_adapter.is_empty() {
+                    (line, true)
+                } else {
+                    // i18n: Options → Network adapter: explanation when two adapters are selected
+                    (
+                        crate::i18n::t("Eligible HTTP downloads use both network adapters.")
+                            .to_owned(),
+                        true,
+                    )
+                }
             }
         };
         let color = if ok {

@@ -601,6 +601,7 @@ pub async fn download(
             status: ConnStatus::Connecting,
             speed: 0,
             mirror: None,
+            adapter: None,
         })
         .collect();
     if browser.is_some() {

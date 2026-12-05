@@ -4968,6 +4968,21 @@ impl App {
     /// state keeps the address without the password); the browser's Referer, Cookie,
     /// User-Agent and form (`context`); Options' connections, proxy and User-Agent.
     ///
+    fn secondary_download_route(&self) -> Option<mdm_engine::Route> {
+        let name = self.settings.secondary_net_adapter.trim();
+        let mdm_engine::Route::Bound(primary) = &self.route else {
+            return None;
+        };
+        if name.is_empty() || name.eq_ignore_ascii_case(&primary.name) {
+            return None;
+        }
+        let route = mdm_engine::net::route_for(name, &crate::netwatch::adapters());
+        match &route {
+            mdm_engine::Route::Bound(other) if other.name != primary.name => Some(route),
+            _ => None,
+        }
+    }
+
     /// Through the first debrid account whose service takes its host (#44), unless turned off
     /// or `direct` (`Item::direct`).
     pub fn request_parts(
@@ -5022,6 +5037,8 @@ impl App {
             proxy: self.settings.download_proxy(url, context),
             dns: self.settings.dns(),
             route: self.route.clone(),
+            secondary_route: self.secondary_download_route(),
+            network_aliases: self.settings.network_aliases.clone(),
             // Through a debrid account when one takes this host (#44).
             unlocker: self.debrid_route().unlocker(url, direct),
             global: Some(self.global.clone()),
@@ -14148,6 +14165,17 @@ impl App {
             }
             None => {}
         }
+
+        let monitor_height = if !self.settings.secondary_net_adapter.is_empty() && h > 260.0 {
+            let top = o.y + chrome::MENU_H + chrome::pane_top();
+            let rect = egui::Rect::from_min_size(pos2(o.x + 6.0, top), egui::vec2(w - 12.0, 126.0));
+            crate::progress::main_network_monitor(ui, rect, &self.settings, &self.items);
+            130.0
+        } else {
+            0.0
+        };
+        let o = pos2(o.x, o.y + monitor_height);
+        let h = h - monitor_height;
 
         // Categories pane.
         let list_left = if self.show_categories {

@@ -24,6 +24,7 @@ const TITLE_H: f32 = if cfg!(windows) {
 
 /// Extra height added to the top tab pane for the deferred Rename row on Download status.
 const RENAME_DROP: f32 = 28.0;
+const NETWORK_CARD_DROP: f32 = 88.0;
 
 /// The frame applied to a progress window (Windows): its client size, pixels per point × 1000
 /// and its system menu's "Hide to the notification area" (translated, when there is one).
@@ -581,7 +582,7 @@ impl Progress {
             (Some(f), Some(t)) => (drawn.done / t as f64).clamp(0.0, 1.0).min(f),
             _ => 0.0,
         };
-        let drop = self.status_drop();
+        let drop = self.status_drop() + network_card_drop(snap);
         let body = if self.details {
             [548.0, 412.0 + drop + torrent_drop(item)]
         } else {
@@ -855,6 +856,10 @@ impl Progress {
         }
 
         let lower = o + vec2(0.0, self.status_drop());
+        if let Some(snap) = snap.filter(|snap| !snap.networks.is_empty()) {
+            network_cards(ui, &p, lower, item.id, snap);
+        }
+        let lower = lower + vec2(0.0, network_card_drop(snap));
 
         // The progress bar: IDM's green on the shared, themed track. After the last byte, while
         // the file is checked or a video joined (#736), it starts again in the accent colour and
@@ -2853,6 +2858,116 @@ fn conn_status(status: &ConnStatus) -> String {
     }
 }
 
+fn network_card_drop(snap: Option<&Snapshot>) -> f32 {
+    if snap.is_some_and(|snap| !snap.networks.is_empty()) {
+        NETWORK_CARD_DROP
+    } else {
+        0.0
+    }
+}
+
+fn network_cards(ui: &Ui, p: &egui::Painter, o: Pos2, item_id: u64, snap: &Snapshot) {
+    let active = snap
+        .networks
+        .iter()
+        .filter(|network| network.speed > 0)
+        .count();
+    let status = if active > 1 {
+        // i18n: headline above the network cards when both adapters have incoming traffic
+        crate::i18n::t("Dual network active")
+    } else {
+        // i18n: headline above the network cards when at most one adapter has incoming traffic
+        crate::i18n::t("Dual network standby")
+    };
+    let downloaded = snap.networks.iter().map(|network| network.downloaded).sum();
+    let speed = snap.networks.iter().map(|network| network.speed).sum();
+    let rows = snap
+        .networks
+        .iter()
+        .map(|network| {
+            let name = network.alias.as_ref().map_or_else(
+                || network.name.clone(),
+                |alias| format!("{alias} · {}", network.name),
+            );
+            (name, network.speed, network.downloaded)
+        })
+        .chain(std::iter::once((
+            // i18n: download progress card with the combined adapter totals
+            crate::i18n::t("Combined").to_owned(),
+            speed,
+            downloaded,
+        )));
+    text(p, o.x + 17.0, o.y + 182.0, status, winui::TEXT());
+    let mut speed_font = winui::system_font();
+    speed_font.size *= 1.42;
+    let colors = [
+        Color32::from_rgb(53, 124, 226),
+        Color32::from_rgb(222, 132, 54),
+        crate::theme::colors().accent,
+    ];
+    for (i, (name, bytes_per_sec, bytes)) in rows.enumerate() {
+        let x = 17.0 + i as f32 * 174.0;
+        let card = r(o, x, 192.0, 165.0, 64.0);
+        let color = colors[i % colors.len()];
+        p.rect_filled(card, 7.0, winui::FIELD());
+        p.rect_stroke(
+            card,
+            7.0,
+            egui::Stroke::new(1.0, winui::FIELD_EDGE()),
+            egui::StrokeKind::Inside,
+        );
+        p.rect_filled(r(o, x + 11.0, 203.0, 7.0, 7.0), 4.0, color);
+        let (name_rect, cut) = winui::text_fit(
+            p,
+            o.x + x + 24.0,
+            o.y + 211.0,
+            &name,
+            winui::TEXT(),
+            o.x + x + 155.0,
+        );
+        if cut {
+            winui::full_on_hover(ui, name_rect, ("network-card-name", item_id, i), &name);
+        }
+        let speed = model::phone_speed(bytes_per_sec as f64);
+        winui::text_font(
+            p,
+            speed_font.clone(),
+            o.x + x + 11.0,
+            o.y + 232.0,
+            &speed,
+            winui::TEXT(),
+        );
+        let received = crate::i18n::fmt(
+            // i18n: under the live speed on each network card; {size} is the received file size
+            crate::i18n::t("{size} downloaded"),
+            &[("size", &model::size(bytes))],
+        );
+        let (rect, cut) = winui::text_fit(
+            p,
+            o.x + x + 11.0,
+            o.y + 248.0,
+            &received,
+            winui::MUTED(),
+            o.x + x + 155.0,
+        );
+        if cut {
+            winui::full_on_hover(ui, rect, ("network-card-bytes", item_id, i), &received);
+        }
+        let tile = ui.interact(
+            card,
+            egui::Id::unique(("network-card", item_id, i)),
+            egui::Sense::focusable_noninteractive(),
+        );
+        winui::expose(
+            &tile,
+            egui::Role::Label,
+            &format!("{status}: {name} · {speed} · {received}"),
+            true,
+            None,
+        );
+    }
+}
+
 /// The connections table (spec "Connections table"): N. · Downloaded · Info.
 fn connections(ui: &mut Ui, p: &egui::Painter, o: Pos2, snap: Option<&Snapshot>) {
     let outer = r(o, 17.0, 273.0, 513.0, 128.0);
@@ -2945,6 +3060,17 @@ fn connections(ui: &mut Ui, p: &egui::Painter, o: Pos2, snap: Option<&Snapshot>)
             .and_then(|i| snap.and_then(|s| s.mirrors.get(i)))
             .map(mdm_engine::MirrorView::place);
         let info = conn_info(&c.status, mirror.as_deref());
+        let adapter = c.adapter.as_deref().map(|name| {
+            snap.and_then(|snap| snap.networks.iter().find(|network| network.name == name))
+                .and_then(|network| network.alias.as_deref())
+                .unwrap_or(name)
+        });
+        let info = match adapter {
+            Some(adapter) if c.speed > 0 => format!("{adapter} · {}/s · {info}", size3(c.speed)),
+            Some(adapter) if !info.is_empty() => format!("{adapter} · {info}"),
+            Some(adapter) => adapter.to_owned(),
+            None => info,
+        };
         // The Info column ends at the scrollbar.
         let (rect, cut) = winui::text_fit(
             &clip,
@@ -3521,4 +3647,203 @@ mod glide_tests {
             assert_eq!(glide_frame(10.0 * mb, Some(0), 1.0, main), None);
         }
     }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Default)]
+struct AdapterMeter {
+    previous: Option<(std::time::Instant, [Option<(u64, u64)>; 2])>,
+    rates: [Option<u64>; 3],
+}
+
+#[cfg(windows)]
+impl AdapterMeter {
+    fn sample(&mut self, adapters: [&String; 2]) -> [Option<u64>; 3] {
+        let now = std::time::Instant::now();
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|(at, _)| now.duration_since(*at).as_secs_f64() < 1.5)
+        {
+            return self.rates;
+        }
+        let current = adapters.map(|name| crate::win32::adapter_received(name));
+        self.rates = [None; 3];
+        if let Some((at, old)) = self.previous.replace((now, current)) {
+            let secs = now.duration_since(at).as_secs_f64();
+            if secs <= 5.0 {
+                for i in 0..2 {
+                    if let (Some((a, x)), Some((b, y))) = (old[i], current[i])
+                        && a == b
+                        && let Some(delta) = y.checked_sub(x)
+                    {
+                        self.rates[i] = Some((delta as f64 / secs).round() as u64);
+                    }
+                }
+                self.rates[2] = self.rates[0].zip(self.rates[1]).map(|(a, b)| a + b);
+            }
+        }
+        self.rates
+    }
+}
+
+/// Main-window monitor of segmented downloads across the selected pair of adapters.
+pub(crate) fn main_network_monitor(
+    ui: &Ui,
+    rect: egui::Rect,
+    settings: &crate::settings::Settings,
+    items: &[Item],
+) {
+    let adapters = [&settings.net_adapter, &settings.secondary_net_adapter];
+    #[cfg(not(windows))]
+    let mut rates = [0u64; 3];
+    let mut bytes = [0u64; 3];
+    for item in items {
+        if let Some(snap) = &item.snap {
+            for network in &snap.networks {
+                if let Some(i) = adapters.iter().position(|name| **name == network.name) {
+                    bytes[i] += network.downloaded;
+                    #[cfg(not(windows))]
+                    if item.live.is_some() {
+                        rates[i] += network.speed;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let rates = [rates[0], rates[1], rates[0] + rates[1]].map(Some);
+    #[cfg(windows)]
+    let rates = ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<AdapterMeter>(egui::Id::unique((
+            "adapter-receive-meter",
+            adapters,
+        )))
+        .sample(adapters)
+    });
+    bytes[2] = bytes[0] + bytes[1];
+    let colors = [
+        Color32::from_rgb(62, 135, 232),
+        Color32::from_rgb(225, 133, 49),
+        Color32::from_rgb(30, 162, 118),
+    ];
+    let p = ui.painter();
+    let width = (rect.width() - 12.0) / 3.0;
+    for i in 0..3 {
+        let name = adapters
+            .get(i)
+            .map_or(crate::i18n::t("Combined"), |adapter| {
+                settings
+                    .network_aliases
+                    .iter()
+                    .find(|(name, _)| name == *adapter)
+                    .map_or(adapter.as_str(), |(_, alias)| alias.as_str())
+            });
+        let corner = rect.left_top() + vec2((width + 6.0) * i as f32, 0.0);
+        let tile = egui::Rect::from_min_size(corner, vec2(width, 61.0));
+        p.rect_filled(tile, 5.0, winui::FIELD());
+        p.circle_filled(corner + vec2(12.0, 12.0), 3.5, colors[i]);
+        let speed = rates[i].map_or_else(
+            || "— Mbps".to_owned(),
+            |v| format!("{:.1} Mbps", v as f64 / 125000.0),
+        );
+        let total = crate::i18n::fmt(
+            crate::i18n::t("{size} downloaded"),
+            &[("size", &model::size(bytes[i]))],
+        );
+        #[cfg(windows)]
+        let total = format!("MDM · {total}");
+        let painter = p.with_clip_rect(tile.intersect(ui.clip_rect()));
+        for (label, x, y, size) in [
+            (name, 21.0, 4.0, 13.0),
+            (speed.as_str(), 9.0, 21.0, 18.0),
+            (total.as_str(), 9.0, 43.0, 12.0),
+        ] {
+            painter.text(
+                corner + vec2(x, y),
+                egui::Align2::LEFT_TOP,
+                label,
+                egui::FontId::proportional(size),
+                winui::TEXT(),
+            );
+        }
+        let response = ui.interact(
+            tile,
+            egui::Id::unique(("main-network", i)),
+            egui::Sense::focusable_noninteractive(),
+        );
+        #[cfg(windows)]
+        let response = response.on_hover_text("Speed: all incoming traffic on the network adapter. Downloaded: file data received by Mister.");
+        winui::expose(
+            &response,
+            egui::Role::Label,
+            &format!("{name} · {speed} · {total}"),
+            true,
+            None,
+        );
+    }
+    let now = ui.input(|i| i.time);
+    let id = egui::Id::unique((
+        "network-speed-history",
+        &settings.net_adapter,
+        &settings.secondary_net_adapter,
+    ));
+    let history = ui.ctx().data_mut(|data| {
+        let points =
+            data.get_temp_mut_or_default::<std::collections::VecDeque<(f64, [Option<u64>; 3])>>(id);
+        while points.front().is_some_and(|(time, _)| now - time > 60.0) {
+            points.pop_front();
+        }
+        if points.back().is_none_or(|(time, _)| now - time >= 0.48) {
+            points.push_back((now, rates));
+        }
+        points.clone()
+    });
+    let graph = egui::Rect::from_min_max(rect.left_top() + vec2(0.0, 65.0), rect.right_bottom());
+    p.rect_filled(graph, 4.0, winui::FIELD());
+    let peak = history
+        .iter()
+        .filter_map(|(_, r)| r[2])
+        .max()
+        .unwrap_or(0)
+        .max(125000);
+    let plot = egui::Rect::from_min_max(graph.min + vec2(68.0, 5.0), graph.max - vec2(5.0, 8.0));
+    p.text(
+        graph.min + vec2(5.0, 4.0),
+        egui::Align2::LEFT_TOP,
+        format!("{:.0} Mbps", peak as f64 / 125000.0),
+        egui::FontId::proportional(11.0),
+        winui::MUTED(),
+    );
+    p.text(
+        graph.left_bottom() + vec2(5.0, -5.0),
+        egui::Align2::LEFT_BOTTOM,
+        "-60 s",
+        egui::FontId::proportional(11.0),
+        winui::MUTED(),
+    );
+    for y in [plot.top(), plot.center().y, plot.bottom()] {
+        p.line_segment(
+            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
+            (0.5, winui::FIELD_EDGE()),
+        );
+    }
+    for i in [2, 0, 1] {
+        let stroke = egui::Stroke::new(if i == 2 { 3.0 } else { 1.5 }, colors[i]);
+        for (a, b) in history.iter().zip(history.iter().skip(1)) {
+            if let (Some(v), Some(w)) = (a.1[i], b.1[i])
+                && b.0 - a.0 < 5.0
+            {
+                let point = |t: f64, rate: u64| {
+                    egui::pos2(
+                        plot.right() - ((now - t) / 60.0) as f32 * plot.width(),
+                        plot.bottom() - (rate as f64 / peak as f64) as f32 * plot.height(),
+                    )
+                };
+                p.line_segment([point(a.0, v), point(b.0, w)], stroke);
+            }
+        }
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(500));
 }

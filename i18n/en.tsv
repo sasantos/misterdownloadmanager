@@ -1323,6 +1323,9 @@
 #. window title in a dialog box; text in a dialog box
 #. what a screen reader calls the Columns dialog's list of the download list's columns
 	Columns	Columns
+#. text in a download's progress window
+#. download progress card with the combined adapter totals
+	Combined	Combined
 #. text in countries.rs
 #. a country's name (where a download's server is)
 	Comoros	Comoros
@@ -1921,6 +1924,12 @@
 #. message or event log entry in the main window
 #. in Import, where the addresses came from: dragged onto the window
 	Dropped links	Dropped links
+#. text in a download's progress window
+#. headline above the network cards when both adapters have incoming traffic
+	Dual network active	Dual network active
+#. text in a download's progress window
+#. headline above the network cards when at most one adapter has incoming traffic
+	Dual network standby	Dual network standby
 #. text in a dialog box
 #. window title: the question asked when an address added is already in the list of downloads
 	Duplicate download link	Duplicate download link
@@ -1959,6 +1968,8 @@
 #. text in countries.rs
 #. a country's name (where a download's server is)
 	El Salvador	El Salvador
+#. text in the Options window
+	Eligible HTTP downloads use both network adapters.	Eligible HTTP downloads use both network adapters.
 #. button in the Help menu's windows (About, updates, shortcuts, Tell a friend)
 	Email	Email
 #. text in phonesettings.rs; checkbox in the Download video window; text in the Download video window; text in videophone.rs
@@ -7489,6 +7500,10 @@
 #. the phone's Properties: a file's size, then its bytes in full: "28.61 MB (30,000,000 bytes)"
 #. {size} = a file size such as "4.2 MB"; {bytes} = a number of bytes (keep the braces as they are)
 	{size} ({bytes} bytes)	{size} ({bytes} bytes)
+#. text in a download's progress window
+#. under the live speed on each network card; {size} is the received file size
+#. {size} = a file size such as "4.2 MB" (keep the braces as they are)
+	{size} downloaded	{size} downloaded
 #. text in remote.rs
 #. remote control page (on a phone): free disk space on the computer; {size} e.g. "120 GB"
 #. {size} = a file size such as "4.2 MB" (keep the braces as they are)

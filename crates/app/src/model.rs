@@ -1208,6 +1208,7 @@ fn tool_snapshot(p: mdm_tools::video::Progress, url: &Url) -> mdm_engine::Snapsh
         },
         speed: p.speed as u64,
         mirror: None,
+        adapter: None,
     });
     let engine = p.engine.unwrap_or_default();
     let segments = if engine.segments.is_empty() {
@@ -1251,6 +1252,7 @@ fn tool_snapshot(p: mdm_tools::video::Progress, url: &Url) -> mdm_engine::Snapsh
         at_service: None,
         finishing: p.merging.flatten(),
         kept: None,
+        networks: Vec::new(),
         checksum_warning: None,
         mirrors: Vec::new(),
     }
@@ -3975,6 +3977,7 @@ mod helper_connection_tests {
             status: ConnStatus::Receiving,
             speed: 10,
             mirror: None,
+            adapter: None,
         };
         p.helper = None;
         p.engine = Some(mdm_tools::streams::View {

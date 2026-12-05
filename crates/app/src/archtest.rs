@@ -1308,6 +1308,7 @@ mod tests {
             server: None,
             finishing: None,
             kept: None,
+            networks: Vec::new(),
             checksum_warning: None,
             mirrors: Vec::new(),
         };

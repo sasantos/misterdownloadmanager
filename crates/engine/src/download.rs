@@ -179,6 +179,10 @@ pub struct Options {
     /// Options → Proxy / Socks → Network adapter (#35): the adapter every connection goes
     /// through, or none at all.
     pub route: crate::net::Route,
+    /// A second bound adapter for direct segmented HTTP requests only.
+    pub secondary_route: Option<crate::net::Route>,
+    /// Display names keyed by adapter name, independent from socket binding.
+    pub network_aliases: Vec<(String, String)>,
     /// A service account that unlocks this download's link first (#44, `crate::unlock`): asked
     /// before the first request and when the direct link dies. Not in the resume state (like
     /// the headers): whoever resumes gives it again.
@@ -344,6 +348,8 @@ impl Default for Options {
             family: Vec::new(),
             dns: Default::default(),
             route: Default::default(),
+            secondary_route: None,
+            network_aliases: Vec::new(),
             unlocker: None,
             proxy: Proxy::None,
             global: None,
@@ -949,6 +955,8 @@ pub struct ConnView {
     /// The mirror it fetches from now (an index into [`Snapshot::mirrors`]); None: the
     /// download's own address.
     pub mirror: Option<usize>,
+    /// Adapter carrying the current response in dual-network mode.
+    pub adapter: Option<String>,
 }
 
 impl ConnView {
@@ -973,6 +981,16 @@ pub struct SegmentView {
     pub end: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct NetworkView {
+    pub name: String,
+    pub alias: Option<String>,
+    /// File bytes attributed to this adapter during the current run.
+    pub downloaded: u64,
+    /// Current combined rate of this adapter's workers, in bytes per second.
+    pub speed: u64,
+}
+
 /// A point-in-time view for progress displays.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -984,6 +1002,7 @@ pub struct Snapshot {
     pub resumable: Option<bool>,
     pub segments: Vec<SegmentView>,
     pub connections: Vec<ConnView>,
+    pub networks: Vec<NetworkView>,
     /// Why the download failed (state `Failed`), in English (the command line, logs).
     pub error: Option<String>,
     /// The same failure as data, for an interface that words it in its own language.
@@ -1901,6 +1920,7 @@ impl Download {
                 resumable: None,
                 segments: Vec::new(),
                 connections: Vec::new(),
+                networks: Vec::new(),
                 error: None,
                 failure: None,
                 events: Vec::new(),
@@ -2108,6 +2128,17 @@ impl Shared {
 
     fn snapshot(&self) -> Snapshot {
         let mut s = self.view.lock().unwrap().clone();
+        for network in &mut s.networks {
+            network.speed = s
+                .connections
+                .iter()
+                .filter(|c| {
+                    c.adapter.as_deref() == Some(&network.name)
+                        && matches!(c.status, ConnStatus::Receiving)
+                })
+                .map(|c| c.speed)
+                .sum();
+        }
         s.server = self.seen.get().and_then(|seen| seen.get());
         if let Some(p) = self.planner.lock().unwrap().as_ref() {
             s.downloaded = p.downloaded() + self.held.load(Ordering::Relaxed);
@@ -2141,10 +2172,23 @@ impl Shared {
     /// fetches from one.
     fn received(&self, id: WorkerId, n: u64) {
         let mut mirror = None;
+        let mut adapter = None;
         self.conn(id, |c| {
             c.downloaded += n;
             mirror = c.mirror;
+            adapter = c.adapter.clone();
         });
+        if let Some(adapter) = adapter
+            && let Some(network) = self
+                .view
+                .lock()
+                .unwrap()
+                .networks
+                .iter_mut()
+                .find(|network| network.name == adapter)
+        {
+            network.downloaded += n;
+        }
         if let Some(i) = mirror
             && let Some(m) = self.mirrors.lock().unwrap().get_mut(i)
         {
@@ -2189,6 +2233,7 @@ impl Shared {
                     status: ConnStatus::Connecting,
                     speed: 0,
                     mirror: None,
+                    adapter: None,
                 });
                 v.connections.len() - 1
             }
@@ -2234,6 +2279,9 @@ struct Refreshes {
 struct Ctx {
     /// The download's client: every connection's requests go through its pool.
     client: Client,
+    /// Separate socket pool for the second adapter. Missing if the download cannot use it.
+    secondary_client: std::sync::OnceLock<Client>,
+    secondary_rejected: AtomicBool,
     /// The file's version; each range request's `If-Range` is chosen from them.
     validators: Mutex<Validators>,
     /// Where ranges come from now (after redirects); switched when it expires.
@@ -3269,6 +3317,8 @@ async fn run_fresh(
         saved.browser_like = browser.is_some();
         saved.ipv4 = final_url.host_str().and_then(|h| opts.family_of(h));
         let ctx = Arc::new(Ctx {
+            secondary_client: Default::default(),
+            secondary_rejected: Default::default(),
             client: client0.clone(),
             validators: Mutex::new(validators),
             target: Mutex::new(Target {
@@ -3520,6 +3570,8 @@ async fn run_fresh_ftp(
         );
         saved.checksum = opts.checksum.clone();
         let ctx = Arc::new(Ctx {
+            secondary_client: Default::default(),
+            secondary_rejected: Default::default(),
             // FTP's connections are its own (`ftp`): this client's are none of the server's.
             client: client(&opts, &req.url, &AsGet::default(), &Default::default())?,
             validators: Mutex::new(validators),
@@ -3757,6 +3809,8 @@ async fn run_resume(
         &dest.file_name().unwrap_or_default().to_string_lossy(),
     );
     let ctx = Arc::new(Ctx {
+        secondary_client: Default::default(),
+        secondary_rejected: Default::default(),
         client,
         validators: Mutex::new({
             let mut v = saved.validators.clone();
@@ -4145,6 +4199,21 @@ async fn segmented(
         // Complete: the final state stays until `finish` has renamed the part file, so a
         // crash in between still resumes (to an immediate rename).
         Ok(()) | Err(_) => save_state(&ctx, &mut saved, &path, &mut synced, true).await?,
+    }
+    if result.is_ok() {
+        let totals = ctx
+            .shared
+            .view
+            .lock()
+            .unwrap()
+            .networks
+            .iter()
+            .map(|network| format!("{}: {} B", network.name, network.downloaded))
+            .collect::<Vec<_>>();
+        if !totals.is_empty() {
+            ctx.shared
+                .event(format!("Network totals this run: {}", totals.join(" · ")));
+        }
     }
     // Said stopped, it stays stopped, even when its last bytes came in meanwhile: the next start
     // finds every byte in, checks and names the file (#1328).
@@ -5434,6 +5503,50 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
     let mut next_id: WorkerId = 0;
     let probing = first.is_some();
     ctx.shared.with_planner(|p| p.set_stall_after(STALL_AFTER));
+    // No more connections than the host is known to allow.
+    let target = ctx.target();
+    if let Some(route @ net::Route::Bound(secondary)) = &ctx.opts.secondary_route
+        && let net::Route::Bound(primary) = &ctx.opts.route
+        && primary.name != secondary.name
+        && ctx.ftp.is_none()
+        && ctx.browser.is_none()
+        && target.post.is_none()
+        && ctx.opts.unlocker.is_none()
+        && match &ctx.opts.proxy {
+            Proxy::None | Proxy::Direct => true,
+            Proxy::System => net::system_proxy(&target.url).is_none(),
+            _ => false,
+        }
+        && ctx.opts.connections() > 1
+        && !net::is_this_computer(target.url.host_str().unwrap_or_default())
+    {
+        let mut opts = ctx.opts.clone();
+        opts.route = route.clone();
+        let seen = ctx.shared.seen.get().cloned().unwrap_or_default();
+        if let Ok(client) = client(&opts, &target.url, &ctx.as_get, &seen) {
+            let _ = ctx.secondary_client.set(client);
+            ctx.shared.view.lock().unwrap().networks = [primary, secondary]
+                .into_iter()
+                .map(|adapter| NetworkView {
+                    name: adapter.label.clone(),
+                    alias: ctx
+                        .opts
+                        .network_aliases
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(&adapter.name))
+                        .map(|(_, alias)| alias.trim())
+                        .filter(|alias| !alias.is_empty())
+                        .map(str::to_owned),
+                    downloaded: 0,
+                    speed: 0,
+                })
+                .collect();
+            ctx.shared.event(format!(
+                "Dual network configured: {} + {}",
+                primary.name, secondary.name
+            ));
+        }
+    }
     if let Some(body) = first {
         // The probe's body is byte 0 onward: reserve that segment for connection 0 before any
         // other connection can split or take it.
@@ -5441,8 +5554,7 @@ async fn supervise(ctx: Arc<Ctx>, first: Option<Body>) -> Result<(), Error> {
         set.spawn(worker(ctx.clone(), 0, Some(body)));
         next_id = 1;
     }
-    // No more connections than the host is known to allow.
-    let host = ctx.target().url.host_str().unwrap_or("").to_owned();
+    let host = target.url.host_str().unwrap_or("").to_owned();
     let learned = ctx.opts.host_limits.as_ref().and_then(|h| h.cap(&host));
     let wanted = ctx.opts.connections();
     if let Some(cap) = learned.filter(|c| *c < wanted) {
@@ -5627,10 +5739,15 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
         } else {
             ctx.source_for(id)
         };
+        let primary = ctx
+            .secondary_client
+            .get()
+            .and_then(|_| ctx.opts.route.label());
         ctx.shared.conn(id, |c| {
             c.status = ConnStatus::Connecting;
             c.speed = 0;
             c.mirror = mirror;
+            c.adapter = primary.map(str::to_owned);
         });
         let target = match mirror.and_then(|i| ctx.mirror_target(i)) {
             Some(t) => t,
@@ -5703,6 +5820,23 @@ async fn worker(ctx: Arc<Ctx>, id: WorkerId, mut first: Option<Body>) -> Result<
             }
             Err(e) => {
                 ctx.shared.with_planner(|p| p.release(id));
+                if !e.is_fatal()
+                    && ctx
+                        .opts
+                        .secondary_route
+                        .as_ref()
+                        .and_then(net::Route::label)
+                        .is_some_and(|adapter| {
+                            let mut used = false;
+                            ctx.shared
+                                .conn(id, |c| used = c.adapter.as_deref() == Some(adapter));
+                            used
+                        })
+                    && !matches!(e, Error::SlowConnection)
+                {
+                    ctx.secondary_rejected.store(true, Ordering::Relaxed);
+                    continue;
+                }
                 if e.is_fatal() {
                     // What stopped the download shows on the connection that met it, not
                     // "Connecting..." (#1577).
@@ -5837,7 +5971,21 @@ async fn receive_all(
                     to = to.min(from - overlap + cap);
                 }
                 let asked = std::time::Instant::now();
-                let b = request(ctx, target, from - overlap, to).await?;
+                let b = if id % 2 == 1 {
+                    match request_secondary(ctx, id, target, from - overlap, to).await {
+                        Some(body) => body,
+                        None => {
+                            if ctx.secondary_client.get().is_some() {
+                                ctx.shared.conn(id, |c| {
+                                    c.adapter = ctx.opts.route.label().map(str::to_owned);
+                                });
+                            }
+                            request(ctx, target, from - overlap, to).await?
+                        }
+                    }
+                } else {
+                    request(ctx, target, from - overlap, to).await?
+                };
                 ctx.answered_in(asked.elapsed());
                 b
             }
@@ -5864,6 +6012,79 @@ enum Received {
     Lost,
     /// All of a capped request (`request_cap`) came, up to here; the segment goes on.
     More(u64),
+}
+
+/// A second-route response must identify the same file with the primary route's strong
+/// ETag and return the exact requested range. Otherwise retry that range on the primary.
+async fn request_secondary(
+    ctx: &Ctx,
+    id: WorkerId,
+    target: &Target,
+    from: u64,
+    to: u64,
+) -> Option<Body> {
+    let client = ctx.secondary_client.get()?;
+    if target.mirror.is_some()
+        || target.post.is_some()
+        || target.generation != 0
+        || from >= to
+        || ctx.secondary_rejected.load(Ordering::Relaxed)
+    {
+        return None;
+    }
+    let etag = {
+        let validators = ctx.validators.lock().unwrap();
+        let etag = validators.etag.as_deref()?;
+        (validators.if_range(target.url.host_str()) == Some(etag)).then(|| etag.to_owned())?
+    };
+    let req = build(
+        client,
+        target.url.clone(),
+        None,
+        &target.headers,
+        ctx.opts.site_agent(),
+        ctx.opts.cookie_jar.as_deref(),
+    )
+    .header(header::RANGE, range_value(from, to - from))
+    .header(header::IF_RANGE, etag.as_str());
+    let response = cancellable(&ctx.cancel, async { Ok(req.send().await?) })
+        .await
+        .ok()
+        .filter(|response| {
+            let head = Head::of(response);
+            response.url() == &target.url
+                && secondary_response_matches(&head, &etag, from, to, ctx.size)
+                && digest_agrees(ctx, true, &head)
+        });
+    let Some(response) = response else {
+        if !ctx.secondary_rejected.swap(true, Ordering::Relaxed) && !ctx.cancel.is_cancelled() {
+            ctx.shared.event("Secondary adapter did not return the expected range; continuing on the primary adapter.".to_owned());
+        }
+        return None;
+    };
+    ctx.shared.conn(id, |c| {
+        c.adapter = ctx
+            .opts
+            .secondary_route
+            .as_ref()
+            .and_then(net::Route::label)
+            .map(str::to_owned);
+    });
+    ctx.learn_ranges(true);
+    ctx.range_answered.notify_one();
+    Some(Body::Http(response))
+}
+
+fn secondary_response_matches(head: &Head, etag: &str, from: u64, to: u64, size: u64) -> bool {
+    head.status == StatusCode::PARTIAL_CONTENT
+        && head
+            .headers
+            .get(header::ETAG)
+            .is_some_and(|v| v.as_bytes() == etag.as_bytes())
+        && !is_web_page(&head.headers)
+        && parse_content_range(&head.headers).is_ok_and(|(start, end, total)| {
+            start == from && end.checked_add(1) == Some(to) && total == Some(size)
+        })
 }
 
 /// `GET` bytes `[from, to)`; checks the server returned exactly that range of the same file.
@@ -7939,6 +8160,30 @@ pub(crate) async fn cancellable<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_network_requires_an_exact_range_of_the_same_file() {
+        let mut head = Head {
+            status: StatusCode::PARTIAL_CONTENT,
+            headers: HeaderMap::new(),
+            url: Url::parse("https://example.test/archive").unwrap(),
+            len: Some(10),
+            from: None,
+        };
+        head.headers
+            .insert(header::ETAG, HeaderValue::from_static("\"file\""));
+        head.headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 10-19/40"),
+        );
+        assert!(secondary_response_matches(&head, "\"file\"", 10, 20, 40));
+        assert!(!secondary_response_matches(&head, "\"other\"", 10, 20, 40));
+        assert!(!secondary_response_matches(&head, "\"file\"", 9, 20, 40));
+        assert!(!secondary_response_matches(&head, "\"file\"", 10, 21, 40));
+        assert!(!secondary_response_matches(&head, "\"file\"", 10, 20, 41));
+        head.status = StatusCode::OK;
+        assert!(!secondary_response_matches(&head, "\"file\"", 10, 20, 40));
+    }
 
     /// A form's first post isn't held back; each repost waits twice as long as the one before,
     /// and never longer than a page's own wait may be (#1593).

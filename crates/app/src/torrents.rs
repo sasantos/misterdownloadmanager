@@ -1952,6 +1952,7 @@ impl Run {
             at_service: None,
             finishing: None,
             kept: None,
+            networks: Vec::new(),
             checksum_warning: None,
             mirrors: Vec::new(),
         };

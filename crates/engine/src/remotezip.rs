@@ -894,6 +894,7 @@ impl Fetch {
             server: None,
             finishing: None,
             kept: None,
+            networks: Vec::new(),
             checksum_warning: None,
             mirrors: Vec::new(),
         }));
@@ -1016,6 +1017,7 @@ impl Run {
                 status: ConnStatus::Connecting,
                 speed: 0,
                 mirror: None,
+                adapter: None,
             }];
         }
         for (entry, _) in files.into_iter().filter(|f| !f.1) {

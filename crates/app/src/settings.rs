@@ -484,6 +484,10 @@ pub struct Settings {
     /// adapter (its name as the system shows it, or one of its addresses), or none at all; ""
     /// lets the system choose.
     pub net_adapter: String,
+    /// Optional second adapter for direct, segmented HTTP downloads.
+    pub secondary_net_adapter: String,
+    /// Friendly card names by Windows adapter name. Identities and routes stay unchanged.
+    pub network_aliases: Vec<(String, String)>,
     /// "Use FTP in PASV mode": passive data connections (the client connects; works behind
     /// NAT), else active. Named anew when FTP arrived: `ftp_pasv` was saved as false while
     /// the box was greyed.
@@ -815,6 +819,8 @@ impl Default for Settings {
             dns_nextdns_id: String::new(),
             dns_fallback: false,
             net_adapter: String::new(),
+            secondary_net_adapter: String::new(),
+            network_aliases: Vec::new(),
             ftp_passive: true,
             site_logins: Vec::new(),
             allowed_certs: Vec::new(),
